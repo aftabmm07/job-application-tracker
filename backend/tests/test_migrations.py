@@ -1,9 +1,12 @@
 from pathlib import Path
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from app.migration_safety import BASELINE, migration_url, verify_legacy_schema
@@ -27,8 +30,12 @@ def configuration(connection):
 def test_fresh_upgrade_and_metadata_match(connection):
     config = configuration(connection)
     command.upgrade(config, "head")
-    assert set(inspect(connection).get_table_names()) == {"job_applications", "users", "sessions", "email_verification_tokens", "email_verification_outbox", "alembic_version"}
-    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0005_user_profile"
+    assert set(inspect(connection).get_table_names()) == {
+        "job_applications", "users", "sessions", "email_verification_tokens",
+        "email_verification_outbox", "ai_budget_control", "ai_budget_months",
+        "ai_budget_attempts", "alembic_version",
+    }
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006_ai_budget_ledger"
     command.check(config)
     indexes = {index["name"] for index in inspect(connection).get_indexes("sessions")}
     assert {"ix_sessions_token_hash", "ix_sessions_user_id", "ix_sessions_expires_at", "ix_sessions_idle_expires_at"} <= indexes
@@ -177,7 +184,7 @@ def test_upgrade_from_0002_preserves_all_existing_records(connection):
     user_columns = "id, email, password_hash, created_at, is_active, email_verified_at"
     before["users"] = connection.execute(text(f"SELECT {user_columns} FROM users ORDER BY id")).all()
     command.upgrade(config, "head")
-    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0005_user_profile"
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006_ai_budget_ledger"
     assert connection.scalar(text("SELECT count(*) FROM email_verification_tokens")) == 0
     assert connection.scalar(text("SELECT count(*) FROM email_verification_outbox")) == 0
     for table in tables:
@@ -300,7 +307,7 @@ def test_profile_upgrade_from_0004_preserves_existing_records(connection):
     old_user_columns = [column.name for column in User.__table__.columns
                         if column.name not in {"full_name", "professional_headline", "location",
                                                "linkedin_url", "github_url", "portfolio_url"}]
-    command.upgrade(config, "head")
+    command.upgrade(config, "0005_user_profile")
     assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0005_user_profile"
     for table in tables:
         columns = ", ".join(old_user_columns) if table == "users" else "*"
@@ -313,8 +320,8 @@ def test_profile_upgrade_from_0004_preserves_existing_records(connection):
         assert actual[column.name]["nullable"] == column.nullable
         assert str(actual[column.name]["type"].compile(dialect=connection.dialect)) == str(
             column.type.compile(dialect=connection.dialect))
-    command.check(config)
     command.upgrade(config, "head")
+    command.check(config)
 
 
 def test_outbox_migration_schema_matches_model(connection):
@@ -389,3 +396,163 @@ def test_migrated_outbox_unique_token_and_cascade(connection):
             insert_outbox(connection)
     connection.execute(text("DELETE FROM email_verification_tokens WHERE id = 1"))
     assert connection.scalar(text("SELECT count(*) FROM email_verification_outbox")) == 0
+
+
+def test_ai_budget_upgrade_is_additive_seeded_and_downgrade_refuses_data_loss(connection):
+    from app.models import AiBudgetAttempt, AiBudgetMonth
+
+    config = configuration(connection)
+    command.upgrade(config, "0005_user_profile")
+    seed_authentication_records(connection)
+    previous_tables = ("users", "sessions", "job_applications",
+                       "email_verification_tokens", "email_verification_outbox")
+    before = {name: connection.execute(text(f"SELECT * FROM {name}")).all()
+              for name in previous_tables}
+
+    command.upgrade(config, "0006_ai_budget_ledger")
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006_ai_budget_ledger"
+    assert connection.execute(text(
+        "SELECT id, suspended, recovery_required, reason_code, generation, "
+        "designated_worker_id, recovery_verified_at FROM ai_budget_control"
+    )).one() == (1, True, True, "not_activated", 0, None, None)
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_months")) == 0
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_attempts")) == 0
+    assert set(inspect(connection).get_table_names()) == {
+        "job_applications", "users", "sessions", "email_verification_tokens",
+        "email_verification_outbox", "ai_budget_control", "ai_budget_months",
+        "ai_budget_attempts", "alembic_version",
+    }
+    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all() == [
+        "0006_ai_budget_ledger"]
+    for name in previous_tables:
+        assert connection.execute(text(f"SELECT * FROM {name}")).all() == before[name]
+    command.check(config)
+    created = datetime(2030, 1, 1, tzinfo=UTC)
+    connection.execute(insert(AiBudgetMonth).values(month_start_utc=date(2030, 1, 1)))
+    connection.execute(insert(AiBudgetAttempt).values(
+        id=uuid4(), attempt_kind="incident", month_start_utc=date(2030, 1, 1),
+        state="uncertain", reserved_micro_eur=0, incident_code="unexpected_charge",
+        uncertainty_code="billing_unknown", uncertain_at=created + timedelta(minutes=1),
+        created_at=created, updated_at=created + timedelta(minutes=2),
+    ))
+    ledger_tables = ("ai_budget_control", "ai_budget_months", "ai_budget_attempts")
+    ledger_before = {name: connection.execute(text(f"SELECT * FROM {name}")).all()
+                     for name in ledger_tables}
+    with pytest.raises(RuntimeError, match="intentionally disabled"):
+        command.downgrade(config, "0005_user_profile")
+    assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0006_ai_budget_ledger"
+    for name in ledger_tables:
+        assert connection.execute(text(f"SELECT * FROM {name}")).all() == ledger_before[name]
+    for name in previous_tables:
+        assert connection.execute(text(f"SELECT * FROM {name}")).all() == before[name]
+
+
+def test_ai_budget_migration_columns_and_constraints_match_models(connection):
+    from app.models import AiBudgetAttempt, AiBudgetControl, AiBudgetMonth
+    from sqlalchemy import CheckConstraint
+
+    command.upgrade(configuration(connection), "head")
+    inspector = inspect(connection)
+    for model in (AiBudgetControl, AiBudgetMonth, AiBudgetAttempt):
+        table = model.__table__
+        reflected = {column["name"]: column for column in inspector.get_columns(table.name)}
+        assert set(reflected) == set(table.columns.keys())
+        for column in table.columns:
+            assert reflected[column.name]["nullable"] == column.nullable
+            assert str(reflected[column.name]["type"].compile(dialect=connection.dialect)) == str(
+                column.type.compile(dialect=connection.dialect))
+        assert {item["name"] for item in inspector.get_check_constraints(table.name)} == {
+            item.name for item in table.constraints if isinstance(item, CheckConstraint)}
+    assert {item["name"] for item in inspector.get_indexes("ai_budget_attempts")} == {
+        "ix_ai_budget_attempts_month_state_created",
+    }
+    assert {item["name"] for item in inspector.get_unique_constraints("ai_budget_attempts")} == {
+        "uq_ai_budget_attempts_user_key", "uq_ai_budget_attempts_provider_request_id",
+    }
+    foreign_keys = {item["name"]: item for item in inspector.get_foreign_keys("ai_budget_attempts")}
+    assert set(foreign_keys) == {"fk_ai_budget_attempts_month", "fk_ai_budget_attempts_user"}
+    assert foreign_keys["fk_ai_budget_attempts_month"]["referred_table"] == "ai_budget_months"
+    assert foreign_keys["fk_ai_budget_attempts_month"]["options"]["ondelete"] == "RESTRICT"
+    assert foreign_keys["fk_ai_budget_attempts_user"]["referred_table"] == "users"
+    assert foreign_keys["fk_ai_budget_attempts_user"]["referred_columns"] == ["id"]
+    assert foreign_keys["fk_ai_budget_attempts_user"]["options"]["ondelete"] == "SET NULL"
+
+
+def test_ai_budget_migrated_constraints_reject_invalid_financial_and_lifecycle_rows(connection):
+    from app.models import AiBudgetAttempt, AiBudgetMonth
+
+    command.upgrade(configuration(connection), "head")
+    created = datetime(2030, 1, 1, tzinfo=UTC)
+    connection.execute(insert(AiBudgetMonth).values(month_start_utc=date(2030, 1, 1)))
+    with pytest.raises(IntegrityError):
+        with connection.begin_nested():
+            connection.execute(insert(AiBudgetMonth).values(month_start_utc=date(2030, 1, 2)))
+    base = dict(
+        id=uuid4(), attempt_kind="request", month_start_utc=date(2030, 1, 1),
+        idempotency_key=uuid4(), fingerprint=b"f" * 32, fingerprint_key_version="v1",
+        state="settled", reserved_micro_eur=1000, actual_micro_eur=None,
+        exceptional_actual_micro_eur=Decimal(10**25), incident_code=None,
+        dispatch_owner=uuid4(), dispatch_generation=1,
+        dispatch_claimed_at=created + timedelta(minutes=1), provider_request_id=uuid4(),
+        finalized_at=created + timedelta(minutes=3),
+        created_at=created, updated_at=created + timedelta(minutes=5),
+    )
+    for invalid in (
+        base,
+        base | {"id": uuid4(), "incident_code": "individual_overflow",
+                "updated_at": created},
+        base | {"id": uuid4(), "incident_code": "individual_overflow",
+                "dispatch_generation": None},
+    ):
+        with pytest.raises(IntegrityError):
+            with connection.begin_nested():
+                connection.execute(insert(AiBudgetAttempt).values(**invalid))
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_attempts")) == 0
+    ordinary = base | {"id": uuid4(), "provider_request_id": uuid4(),
+                       "actual_micro_eur": 0, "exceptional_actual_micro_eur": None,
+                       "incident_code": None}
+    connection.execute(insert(AiBudgetAttempt).values(**ordinary))
+    with pytest.raises(IntegrityError):
+        with connection.begin_nested():
+            connection.execute(insert(AiBudgetAttempt).values(**(ordinary | {
+                "id": uuid4(), "provider_request_id": uuid4(), "actual_micro_eur": -1,
+            })))
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_attempts")) == 1
+
+
+def test_ai_budget_migrated_user_deletion_preserves_unresolved_attempt(connection):
+    from app.models import AiBudgetAttempt, AiBudgetMonth
+
+    command.upgrade(configuration(connection), "head")
+    connection.execute(text("INSERT INTO users (id, email, password_hash) "
+                            "VALUES (1, 'fictional-ledger@example.com', '$argon2id$synthetic-test-hash')"))
+    connection.execute(insert(AiBudgetMonth).values(month_start_utc=date(2030, 1, 1)))
+    attempt_id = uuid4()
+    connection.execute(insert(AiBudgetAttempt).values(
+        id=attempt_id, attempt_kind="request", month_start_utc=date(2030, 1, 1),
+        user_id=1, idempotency_key=uuid4(), fingerprint=b"f" * 32,
+        fingerprint_key_version="v1", state="reserved", reserved_micro_eur=1000,
+    ))
+    connection.execute(text("DELETE FROM users WHERE id = 1"))
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_attempts")) == 1
+    assert connection.scalar(text("SELECT user_id FROM ai_budget_attempts")) is None
+
+
+def test_ai_budget_migrated_month_with_attempt_rejects_deletion(connection):
+    from app.models import AiBudgetAttempt, AiBudgetMonth
+
+    command.upgrade(configuration(connection), "head")
+    month = date(2030, 1, 1)
+    connection.execute(insert(AiBudgetMonth).values(month_start_utc=month))
+    attempt_id = uuid4()
+    connection.execute(insert(AiBudgetAttempt).values(
+        id=attempt_id, attempt_kind="incident", month_start_utc=month,
+        state="uncertain", reserved_micro_eur=0, incident_code="unexpected_charge",
+        uncertainty_code="billing_unknown", uncertain_at=datetime(2030, 1, 1, tzinfo=UTC),
+        created_at=datetime(2030, 1, 1, tzinfo=UTC),
+        updated_at=datetime(2030, 1, 1, tzinfo=UTC) + timedelta(minutes=1),
+    ))
+    with pytest.raises(IntegrityError):
+        with connection.begin_nested():
+            connection.execute(text("DELETE FROM ai_budget_months WHERE month_start_utc = '2030-01-01'"))
+    assert connection.scalar(text("SELECT count(*) FROM ai_budget_attempts")) == 1

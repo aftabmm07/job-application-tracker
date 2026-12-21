@@ -159,6 +159,9 @@ def stack_connection(identity=(NAME, "public", "jobtracker_stack", 5432), revisi
     ("0001_legacy", ("alembic_version", "job_applications")),
     ("0005_user_profile", ("alembic_version", "job_applications", "users", "sessions",
                            "email_verification_tokens", "email_verification_outbox")),
+    ("0006_ai_budget_ledger", ("alembic_version", "job_applications", "users", "sessions",
+                               "email_verification_tokens", "email_verification_outbox",
+                               "ai_budget_control", "ai_budget_months", "ai_budget_attempts")),
 ])
 def test_stack_migration_accepts_only_expected_identity_and_schema(revision, tables):
     connection, inspector = stack_connection(revision=revision, tables=tables)
@@ -174,6 +177,14 @@ def test_stack_migration_accepts_only_expected_identity_and_schema(revision, tab
     ((NAME, "public", "jobtracker_stack", 5432), None, ("users",)),
     ((NAME, "public", "jobtracker_stack", 5432), "unknown_revision", ("alembic_version",)),
     ((NAME, "public", "jobtracker_stack", 5432), "0005_user_profile", ("alembic_version",)),
+    ((NAME, "public", "jobtracker_stack", 5432), "0006_ai_budget_ledger",
+     ("alembic_version", "job_applications", "users", "sessions",
+      "email_verification_tokens", "email_verification_outbox",
+      "ai_budget_control", "ai_budget_months")),
+    ((NAME, "public", "jobtracker_stack", 5432), "0006_ai_budget_ledger",
+     ("alembic_version", "job_applications", "users", "sessions",
+      "email_verification_tokens", "email_verification_outbox",
+      "ai_budget_control", "ai_budget_months", "ai_budget_attempts", "unexpected")),
 ])
 def test_stack_migration_rejects_wrong_identity_revision_or_tables(identity, revision, tables):
     connection, inspector = stack_connection(identity=identity, revision=revision, tables=tables)

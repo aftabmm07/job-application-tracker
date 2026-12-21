@@ -1,7 +1,12 @@
 from datetime import UTC, date, datetime
+from decimal import Decimal
 import secrets
+from uuid import UUID
 
-from sqlalchemy import Boolean, CheckConstraint, Date, ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint, func, false
+from sqlalchemy import (BigInteger, Boolean, CheckConstraint, Date, ForeignKey, Index,
+                        Integer, LargeBinary, Numeric, PrimaryKeyConstraint,
+                        SmallInteger, String, Text, UniqueConstraint, Uuid, column,
+                        extract, func, false, true)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 
 from app.utc_datetime import UTCDateTime
@@ -212,3 +217,233 @@ class EmailVerificationOutbox(Base):
 
     def __repr__(self):
         return "<EmailVerificationOutbox>"
+
+
+class AiBudgetControl(Base):
+    """Dormant singleton for future global AI authorization and recovery."""
+
+    __tablename__ = "ai_budget_control"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_ai_budget_control"),
+        CheckConstraint("id = 1", name="ck_ai_budget_control_singleton"),
+        CheckConstraint("generation >= 0", name="ck_ai_budget_control_generation"),
+        CheckConstraint(
+            "reason_code IN ('none', 'not_activated', 'over_reservation', "
+            "'unexpected_charge', 'aggregate_invalid', 'accounting_discrepancy', "
+            "'reconciliation_failed', 'database_recovery')",
+            name="ck_ai_budget_control_reason",
+        ),
+        CheckConstraint(
+            "(suspended AND recovery_required AND reason_code <> 'none') OR "
+            "(NOT suspended AND NOT recovery_required AND reason_code = 'none' "
+            "AND designated_worker_id IS NOT NULL AND recovery_verified_at IS NOT NULL)",
+            name="ck_ai_budget_control_recovery_state",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=true())
+    reason_code: Mapped[str] = mapped_column(String(32), nullable=False, server_default="not_activated")
+    recovery_required: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=true())
+    designated_worker_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    recovery_verified_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
+
+    def __repr__(self):
+        return "<AiBudgetControl>"
+
+
+class AiBudgetMonth(Base):
+    """Integer micro-euro totals; invalid aggregates are never authoritative."""
+
+    __tablename__ = "ai_budget_months"
+    __table_args__ = (
+        PrimaryKeyConstraint("month_start_utc", name="pk_ai_budget_months"),
+        CheckConstraint(
+            func.coalesce(extract("day", column("month_start_utc", Date())), 0) == 1,
+            name="ck_ai_budget_months_first_day",
+        ),
+        CheckConstraint(
+            "reserved_micro_eur BETWEEN 0 AND 10000000",
+            name="ck_ai_budget_months_reserved_range",
+        ),
+        CheckConstraint(
+            "settled_micro_eur >= 0 AND "
+            "settled_micro_eur <= 99999999999999999999999999999999999999",
+            name="ck_ai_budget_months_settled_finite_range",
+        ),
+        CheckConstraint("updated_at >= created_at", name="ck_ai_budget_months_timestamps"),
+    )
+
+    month_start_utc: Mapped[date] = mapped_column(Date, primary_key=True)
+    reserved_micro_eur: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+    settled_micro_eur: Mapped[Decimal] = mapped_column(Numeric(38, 0), nullable=False, server_default="0")
+    aggregate_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=true())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
+
+    def __repr__(self):
+        return "<AiBudgetMonth>"
+
+
+class AiBudgetAttempt(Base):
+    """Dormant accounting metadata; never persist job text or provider content.
+
+    Schema checks only row shape. A future service must deduplicate independent
+    provider charges before creating incident rows, preserve oversized charges
+    on their original request when one exists, and reconcile every uncertain
+    liability before authorizing more spending. Claim fields are retained on
+    terminal erasure; their historical immutability needs conditional writes.
+    """
+
+    __tablename__ = "ai_budget_attempts"
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_ai_budget_attempts"),
+        UniqueConstraint("user_id", "idempotency_key", name="uq_ai_budget_attempts_user_key"),
+        UniqueConstraint("provider_request_id", name="uq_ai_budget_attempts_provider_request_id"),
+        Index("ix_ai_budget_attempts_month_state_created", "month_start_utc", "state", "created_at"),
+        CheckConstraint("attempt_kind IN ('request', 'incident')", name="ck_ai_budget_attempts_kind"),
+        CheckConstraint(
+            "state IN ('reserved', 'uncertain', 'settled', 'released')",
+            name="ck_ai_budget_attempts_state",
+        ),
+        CheckConstraint(
+            "(attempt_kind = 'request' AND reserved_micro_eur BETWEEN 1 AND 10000000) OR "
+            "(attempt_kind = 'incident' AND reserved_micro_eur = 0)",
+            name="ck_ai_budget_attempts_reservation",
+        ),
+        CheckConstraint(
+            "fingerprint IS NULL OR length(fingerprint) = 32",
+            name="ck_ai_budget_attempts_fingerprint_length",
+        ),
+        CheckConstraint(
+            "fingerprint_key_version IS NULL OR length(fingerprint_key_version) BETWEEN 1 AND 32",
+            name="ck_ai_budget_attempts_key_version",
+        ),
+        CheckConstraint(
+            "(attempt_kind = 'incident' AND user_id IS NULL AND idempotency_key IS NULL "
+            "AND fingerprint IS NULL AND fingerprint_key_version IS NULL "
+            "AND incident_code IS NOT NULL AND state <> 'reserved') OR "
+            "(attempt_kind = 'request' AND (identity_erased_at IS NOT NULL OR "
+            "(idempotency_key IS NOT NULL AND fingerprint IS NOT NULL "
+            "AND fingerprint_key_version IS NOT NULL)))",
+            name="ck_ai_budget_attempts_identity_kind",
+        ),
+        CheckConstraint(
+            "identity_erased_at IS NULL OR (state IN ('settled', 'released') "
+            "AND user_id IS NULL AND idempotency_key IS NULL AND fingerprint IS NULL "
+            "AND fingerprint_key_version IS NULL AND provider_request_id IS NULL "
+            "AND provider_reference IS NULL)",
+            name="ck_ai_budget_attempts_erasure",
+        ),
+        CheckConstraint(
+            "incident_code IS NULL OR incident_code IN "
+            "('unexpected_charge', 'individual_overflow', 'aggregate_overflow', "
+            "'accounting_discrepancy')",
+            name="ck_ai_budget_attempts_incident_code",
+        ),
+        CheckConstraint(
+            "(dispatch_owner IS NULL AND dispatch_generation IS NULL "
+            "AND dispatch_claimed_at IS NULL) OR "
+            "(dispatch_owner IS NOT NULL AND dispatch_generation IS NOT NULL "
+            "AND dispatch_generation >= 0 AND dispatch_claimed_at IS NOT NULL)",
+            name="ck_ai_budget_attempts_claim_tuple",
+        ),
+        CheckConstraint(
+            "(attempt_kind <> 'incident' OR "
+            "(dispatch_owner IS NULL AND provider_request_id IS NULL)) AND "
+            "(provider_request_id IS NULL OR dispatch_owner IS NOT NULL) AND "
+            "(dispatch_owner IS NULL OR provider_request_id IS NOT NULL "
+            "OR identity_erased_at IS NOT NULL)",
+            name="ck_ai_budget_attempts_dispatch_eligibility",
+        ),
+        CheckConstraint(
+            "uncertainty_code IS NULL OR uncertainty_code IN "
+            "('timeout', 'transport', 'commit_unknown', 'billing_unknown', 'other')",
+            name="ck_ai_budget_attempts_uncertainty_code",
+        ),
+        CheckConstraint(
+            "(uncertainty_code IS NULL AND uncertain_at IS NULL) OR "
+            "(uncertainty_code IS NOT NULL AND uncertain_at IS NOT NULL)",
+            name="ck_ai_budget_attempts_uncertainty_pair",
+        ),
+        CheckConstraint(
+            "(state IN ('reserved', 'uncertain') AND finalized_at IS NULL "
+            "AND actual_micro_eur IS NULL AND exceptional_actual_micro_eur IS NULL) OR "
+            "(state = 'settled' AND finalized_at IS NOT NULL AND "
+            "((actual_micro_eur IS NOT NULL AND exceptional_actual_micro_eur IS NULL) OR "
+            "(actual_micro_eur IS NULL AND exceptional_actual_micro_eur IS NOT NULL))) OR "
+            "(state = 'released' AND finalized_at IS NOT NULL "
+            "AND actual_micro_eur IS NULL AND exceptional_actual_micro_eur IS NULL)",
+            name="ck_ai_budget_attempts_financial_state",
+        ),
+        CheckConstraint(
+            "(state <> 'reserved' OR uncertainty_code IS NULL) AND "
+            "(state <> 'uncertain' OR uncertainty_code IS NOT NULL) AND "
+            "(attempt_kind <> 'request' OR state <> 'uncertain' OR dispatch_owner IS NOT NULL) AND "
+            "(attempt_kind <> 'request' OR state <> 'settled' OR dispatch_owner IS NOT NULL "
+            "OR coalesce(incident_code, '') = 'unexpected_charge')",
+            name="ck_ai_budget_attempts_transition_shape",
+        ),
+        CheckConstraint(
+            "actual_micro_eur IS NULL OR actual_micro_eur >= 0",
+            name="ck_ai_budget_attempts_actual_nonnegative",
+        ),
+        CheckConstraint(
+            "exceptional_actual_micro_eur IS NULL OR "
+            "(incident_code IS NOT NULL AND "
+            "coalesce(incident_code, '') IN ('individual_overflow', 'unexpected_charge') AND "
+            "exceptional_actual_micro_eur > 9223372036854775807 AND "
+            "exceptional_actual_micro_eur <= 99999999999999999999999999999999999999 "
+            ")",
+            name="ck_ai_budget_attempts_exceptional_finite_range",
+        ),
+        CheckConstraint(
+            "updated_at >= created_at AND "
+            "(dispatch_claimed_at IS NULL OR "
+            "(dispatch_claimed_at >= created_at AND updated_at >= dispatch_claimed_at)) AND "
+            "(uncertain_at IS NULL OR (uncertain_at >= created_at "
+            "AND updated_at >= uncertain_at AND "
+            "(dispatch_claimed_at IS NULL OR uncertain_at >= dispatch_claimed_at))) AND "
+            "(finalized_at IS NULL OR (finalized_at >= created_at "
+            "AND updated_at >= finalized_at AND "
+            "(dispatch_claimed_at IS NULL OR finalized_at >= dispatch_claimed_at) AND "
+            "(uncertain_at IS NULL OR finalized_at >= uncertain_at))) AND "
+            "(identity_erased_at IS NULL OR (finalized_at IS NOT NULL "
+            "AND identity_erased_at >= finalized_at AND updated_at >= identity_erased_at))",
+            name="ck_ai_budget_attempts_timestamps",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    attempt_kind: Mapped[str] = mapped_column(String(16), nullable=False, server_default="request")
+    month_start_utc: Mapped[date] = mapped_column(
+        ForeignKey("ai_budget_months.month_start_utc", name="fk_ai_budget_attempts_month", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", name="fk_ai_budget_attempts_user", ondelete="SET NULL"), nullable=True,
+    )
+    idempotency_key: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    fingerprint: Mapped[bytes | None] = mapped_column(LargeBinary(32), nullable=True)
+    fingerprint_key_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reserved_micro_eur: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    actual_micro_eur: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    exceptional_actual_micro_eur: Mapped[Decimal | None] = mapped_column(Numeric(38, 0), nullable=True)
+    incident_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    dispatch_owner: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    dispatch_generation: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    dispatch_claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    provider_request_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    provider_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    uncertainty_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    uncertain_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finalized_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    identity_erased_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, server_default=func.now())
+
+    def __repr__(self):
+        return "<AiBudgetAttempt>"
