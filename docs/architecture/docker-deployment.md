@@ -52,3 +52,11 @@ capture service requires an explicit profile, reviewed image digest, and
 development-only delivery setting; normal production SMTP is not part of this
 stack. Project naming alone does not establish resource identity or safety.
 Follow the runbook's separate preflight and approval gates.
+
+The separately opt-in PostgreSQL integration-test harness is not part of this
+Compose project. Its disposable host-based setup uses a dedicated
+non-internal bridge and loopback port `55433`, with separately approved recovery
+for failed creation. An operator-reported disposable run verified creation,
+PostgreSQL integration tests and normal cleanup; revised failed-state recovery
+remains unverified live. This is historical evidence, not current availability. See the
+[test runbook](../postgres-integration-tests.md) and [infrastructure decision](decisions/infra-001-postgres-test-network-and-recovery.md).

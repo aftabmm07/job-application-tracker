@@ -1,7 +1,8 @@
 # AI-assisted job description import — proposed architecture
 
-**Status:** Approved design; not an active application feature. Last source review:
-2026-12-14 on `feature/ai-import-foundation-phase2f1` at `c01ca4f`.
+**Status:** Approved architecture; additive revision `0006_ai_budget_ledger`
+follows `0005_user_profile` and passed a reported isolated PostgreSQL test run.
+AI remains disabled. The design review was recorded on 2026-12-14 at `c01ca4f`.
 See the [milestone log](../ai-import-development-log.md) and [decisions](decisions/ai-001-global-budget-serialization.md).
 
 ## Existing implementation and boundary
@@ -12,33 +13,42 @@ The request is limited to 24,000 UTF-8 bytes; the preview suggests company,
 job title, and location without status, application date, or user identity.
 The policy fixes a EUR 10 monthly authorization cap and EUR 8 default warning,
 using integer micro-euros and UTC month starts. The 64 focused offline tests
-for these two modules passed during Task 2B.1. No import endpoint, provider,
-ledger tables, reservation, dispatch worker, or reconciliation procedure exists.
+for these two modules passed during Task 2B.1. Revision `0006` and the ORM
+source define the three ledger tables, with a default-suspended control row.
+No import endpoint, provider integration, atomic reservation, dispatch worker,
+settlement operation, or reconciliation procedure exists.
 Manual entry and owner-scoped application CRUD remain the active path.
 
 Existing database selection and migration guards remain authoritative. The
-latest source migration is `0005_user_profile`; migration `0004` defines a
-dormant email outbox, which AI import must not activate or reuse.
+revision lineage is `0005_user_profile` → `0006_ai_budget_ledger`. At the
+reported verification checkpoint, revision `0006` source had been authored and
+passed isolated PostgreSQL integration testing in a disposable environment;
+this does not assert a Git commit, production migration, or deployment.
+Migration `0004` defines a dormant email outbox, which AI import
+must not activate or reuse.
 
-## Proposed three-table ledger
+## Authored three-table schema and proposed ledger operations
 
 All amounts are integer micro-euros. The application-wide cap is fixed at
 10,000,000 per UTC calendar month; the warning threshold defaults to 8,000,000
 and includes reserved plus settled liabilities. These are authorization
 controls, not a guarantee of the provider's final invoice.
 
-| Table | Proposed fields and constraints |
+| Table | Schema source and proposed runtime use |
 | --- | --- |
-| `ai_budget_control` | Singleton `id SMALLINT PRIMARY KEY CHECK (id = 1)`, `suspended BOOLEAN NOT NULL`, bounded reason code, suspension time, generation. Migration creates exactly one row. Missing or unreadable row denies AI work. |
+| `ai_budget_control` | Singleton `id SMALLINT PRIMARY KEY CHECK (id = 1)`; suspension and `recovery_required` flags, bounded reason code, `generation BIGINT`, nullable designated-worker UUID and recovery-verification timestamp, update timestamp. Revision `0006` seeds one row with suspension and recovery required, reason `not_activated`, generation 0 and no worker or verification timestamp. The check requires a suspended row to have recovery required and a non-`none` reason; a non-suspended row requires reason `none`, a designated worker and recovery verification. Missing or unreadable control state must deny future AI work. |
 | `ai_budget_months` | `month_start_utc DATE PRIMARY KEY` constrained to day 1; `reserved_micro_eur BIGINT NOT NULL` in `[0, 10000000]`; `settled_micro_eur NUMERIC(38,0) NOT NULL` and nonnegative; `aggregate_valid BOOLEAN NOT NULL`; timestamps. An invalid aggregate is never presented as authoritative. |
-| `ai_budget_attempts` | Opaque UUID primary key; month FK; nullable user FK with `ON DELETE SET NULL`; nullable UUIDv4 idempotency key and versioned HMAC-SHA-256 fingerprint; state; positive reservation at most 10,000,000; nullable nonnegative BIGINT actual charge; timestamps; irreversible opaque dispatch owner/time; optional bounded provider reference; nullable `identity_erased_at`. Unique `(user_id, idempotency_key)` for retained identities; index `(month_start_utc, state, created_at)` for unresolved work. |
+| `ai_budget_attempts` | UUID primary key; `request` or `incident` kind; month FK and nullable user FK with `ON DELETE SET NULL`; nullable UUID idempotency key and versioned 32-byte fingerprint; state and timestamps. Requests reserve 1–10,000,000 micro-euros; incidents reserve zero, have no user/key/fingerprint or dispatch claim, and require an incident code. Settled rows carry exactly one nonnegative ordinary BIGINT charge or exceptional `NUMERIC(38,0)` charge. The exceptional value exceeds signed BIGINT and requires `individual_overflow` or `unexpected_charge` classification. Claimed requests use a dispatch-owner UUID, nonnegative BIGINT generation, claim time and normally a provider-request UUID; the nullable provider reference is bounded to 128 characters. `(user_id, idempotency_key)` and non-null `provider_request_id` are unique; `(month_start_utc, state, created_at)` is indexed. |
 
-State-specific checks pair fingerprint, key version, and idempotency key while
-replay is supported. A `settled` attempt requires an actual charge; a `released`
-attempt requires definite no-charge evidence. Dispatch owner and time are both
-present or absent. Erasure requires identity fields and provider reference to
-be null; unresolved attempts retain reconciliation-critical references until
-approved alternative evidence exists. No job text, prompt, response, API key,
+Schema checks pair fingerprint, key version, and idempotency key while replay
+is supported, require exactly one charge representation for settlement, and
+require no charge fields for reserved, uncertain or released rows. A claimed
+request has owner, generation and claim time together. The schema requires an
+uncertain row's code and timestamp together; a future service must establish
+no-charge evidence before release. Identity erasure is limited to settled or
+released attempts and clears user, key, fingerprint and provider identifiers;
+unresolved attempts retain reconciliation-critical references until approved
+alternative evidence exists. No job text, prompt, response, API key,
 raw provider error, or bearer token belongs in these tables or ORM reprs.
 Database checks cannot alone make dispatch fields immutable; conditional writes
 and restricted mutation permissions must enforce that rule.
@@ -50,28 +60,45 @@ erDiagram
     AI_BUDGET_CONTROL {
         smallint id PK "singleton = 1"
         boolean suspended
+        boolean recovery_required
         string reason_code
+        uuid designated_worker_id "nullable"
         bigint generation
+        datetime recovery_verified_at "nullable"
+        datetime updated_at
     }
     AI_BUDGET_MONTHS {
         date month_start_utc PK
         bigint reserved_micro_eur
         numeric settled_micro_eur "NUMERIC(38,0)"
         boolean aggregate_valid
+        datetime created_at
+        datetime updated_at
     }
     AI_BUDGET_ATTEMPTS {
         uuid id PK
         date month_start_utc FK
         int user_id FK "nullable after deletion"
+        string attempt_kind "request or incident"
         uuid idempotency_key "nullable after erasure"
-        bytes fingerprint "nullable after erasure"
+        binary fingerprint "32 bytes; nullable after erasure"
         string fingerprint_key_version
         string state
         bigint reserved_micro_eur
         bigint actual_micro_eur "nullable"
-        bytes dispatch_owner "nullable"
+        numeric exceptional_actual_micro_eur "NUMERIC(38,0); nullable"
+        string incident_code "nullable"
+        uuid dispatch_owner "nullable"
+        bigint dispatch_generation "nullable"
         datetime dispatch_claimed_at "nullable"
+        uuid provider_request_id "nullable; unique when present"
+        string provider_reference "nullable"
+        string uncertainty_code "nullable"
+        datetime uncertain_at "nullable"
+        datetime finalized_at "nullable"
         datetime identity_erased_at "nullable"
+        datetime created_at
+        datetime updated_at
     }
 ```
 
@@ -93,27 +120,27 @@ sequenceDiagram
     participant Worker as Designated worker (proposed)
     participant Provider as AI provider (not integrated)
     User->>API: Preview request with UUIDv4 idempotency key
-    API->>DB: Lock control; check suspension and prior months
-    API->>DB: Look up key; only if new, create month, reserve, and insert
+    API->>DB: Lock control and check suspension and prior months
+    API->>DB: Look up key and, only if new, create month, reserve, and insert
     alt Existing duplicate attempt
-        DB-->>API: Existing state; no new reservation
+        DB-->>API: Existing state without a new reservation
         API-->>User: No new dispatch
     else Denied reservation
         DB-->>API: Insufficient capacity or failed eligibility
         API-->>User: No dispatch
     else Ambiguous reservation commit
         DB-->>API: Commit outcome unknown
-        API-->>User: No dispatch; verify ledger before recovery
+        API-->>User: No dispatch and verify ledger before recovery
     else Definitely committed new reservation
         DB-->>API: New attempt committed
         API->>Worker: Committed new attempt identifier
-        Worker->>DB: Lock control, month, attempt; recheck and claim once
+        Worker->>DB: Lock control, month, and attempt, then recheck and claim once
         alt Denied dispatch claim
-            DB-->>Worker: Ineligible or suspended; no claim
+            DB-->>Worker: Ineligible or suspended with no claim
             Worker-->>API: No provider call
         else Ambiguous dispatch-claim commit
             DB-->>Worker: Commit outcome unknown
-            Worker-->>API: Quarantine; no provider call
+            Worker-->>API: Quarantine without a provider call
         else Definitely committed eligible dispatch claim
             DB-->>Worker: Exclusive claim committed
             Worker->>Provider: Initiate one bounded request outside DB transaction
@@ -219,14 +246,16 @@ reliably be recognized. Account deletion may null the FK but must not remove
 unresolved billing evidence. Retention and deletion periods require legal and
 privacy review; this design alone does not establish GDPR compliance.
 
-1. **Migration source authoring:** Finalize schema constraints, accounting
-   invariants, account-deletion behavior, and recovery design. An additive
-   revision after `0005_user_profile` must update the stack table allowlist
-   and disposable PostgreSQL fixture expectations together.
-2. **Migration execution:** Review the authored source and offline checks,
-   verify the exact isolated target and current revision, then obtain separate
-   approval for database operations. SQLite/source checks can test constraints
-   and sequential transitions; they cannot prove PostgreSQL locking.
+1. **Migration source and isolated verification:** Additive revision
+   `0006_ai_budget_ledger`, its ORM schema, stack table allowlist and disposable
+   PostgreSQL fixture expectations were authored together.
+   The operator reports successful isolated PostgreSQL integration verification
+   at revision `0006`. Schema checks do not implement or prove runtime ledger
+   authorization and concurrency.
+2. **Future migration execution:** Review the source and checks, verify the
+   exact isolated target and current revision, then obtain separate approval
+   for each database operation. The reported disposable test run does not
+   authorize another migration or establish production deployment.
 3. **Live provider activation:** Implement and verify ledger operations,
    concurrency controls, fault-injection tests, privacy decisions, provider
    billing evidence, reconciliation, and recovery enforcement. Separately
