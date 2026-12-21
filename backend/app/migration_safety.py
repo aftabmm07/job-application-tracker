@@ -27,6 +27,10 @@ STACK_TABLES_BY_REVISION = {
     "0005_user_profile": frozenset({
         "job_applications", "users", "sessions", "email_verification_tokens",
         "email_verification_outbox"}),
+    "0006_ai_budget_ledger": frozenset({
+        "job_applications", "users", "sessions", "email_verification_tokens",
+        "email_verification_outbox", "ai_budget_control", "ai_budget_months",
+        "ai_budget_attempts"}),
 }
 
 

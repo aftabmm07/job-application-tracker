@@ -4,16 +4,50 @@ import os
 from alembic import command
 import psycopg
 import pytest
-from sqlalchemy import delete, inspect
+from sqlalchemy import delete, inspect, text
 from sqlalchemy.orm import Session
 
 from app.auth_config import AuthSettings, get_auth_settings
 from app.auth_limits import AuthRateLimiter, get_auth_limiter
 from app.dependencies import get_db
 from app.main import app
-from app.models import AuthSession, EmailVerificationOutbox, EmailVerificationToken, JobApplication, User
+from app.models import (AiBudgetAttempt, AiBudgetControl, AiBudgetMonth, AuthSession,
+                        EmailVerificationOutbox, EmailVerificationToken, JobApplication, User)
 from app.passwords import PasswordWorkLimiter
 from scripts.postgres_test_harness import TestTarget, UnsafeTestTarget
+
+
+EXPECTED_API_TABLES = {
+    'alembic_version', 'users', 'sessions', 'job_applications',
+    'email_verification_tokens', 'email_verification_outbox',
+    'ai_budget_control', 'ai_budget_months', 'ai_budget_attempts',
+}
+
+
+def verify_disposable_schema(connection):
+    """Accept only the exact authorized migrated ledger schema and seed."""
+    if set(inspect(connection).get_table_names()) != EXPECTED_API_TABLES:
+        raise UnsafeTestTarget('Unexpected disposable API schema')
+    revisions = connection.execute(text('SELECT version_num FROM alembic_version')).scalars().all()
+    if revisions != ['0006_ai_budget_ledger']:
+        raise UnsafeTestTarget('Unexpected disposable API revision')
+    from sqlalchemy import func, select
+    controls = connection.execute(select(
+        AiBudgetControl.id, AiBudgetControl.suspended,
+        AiBudgetControl.recovery_required, AiBudgetControl.reason_code,
+        AiBudgetControl.generation, AiBudgetControl.designated_worker_id,
+        AiBudgetControl.recovery_verified_at,
+    )).all()
+    if [tuple(row) for row in controls] != [(1, True, True, 'not_activated', 0, None, None)]:
+        raise UnsafeTestTarget('Disposable AI control state is not safely suspended')
+    for model in (AiBudgetMonth, AiBudgetAttempt):
+        if connection.scalar(select(func.count()).select_from(model)):
+            raise UnsafeTestTarget('Disposable AI ledger is not empty')
+
+
+@pytest.fixture
+def verify_ledger_schema():
+    return verify_disposable_schema
 
 
 @pytest.fixture(scope='session')
@@ -57,9 +91,7 @@ def pg_engine(pg_target):
             tables = set(inspect(connection).get_table_names())
             if not tables:
                 command.upgrade(pg_target.migration_config(connection, 'api'), 'head')
-            elif tables != {'alembic_version', 'users', 'sessions', 'job_applications',
-                             'email_verification_tokens', 'email_verification_outbox'}:
-                raise UnsafeTestTarget('Unexpected disposable API schema')
+            verify_disposable_schema(connection)
             # Every test must start empty; no adoption of existing test rows.
             from sqlalchemy import func, select
             for model in (User, AuthSession, JobApplication, EmailVerificationToken,
@@ -92,5 +124,7 @@ def api(pg_engine, monkeypatch):
         app.dependency_overrides.update(previous)
         # Test-fixture teardown ONLY: real commits, only the run-specific API DB.
         with pg_engine.begin() as connection:
+            connection.execute(delete(AiBudgetAttempt))
+            connection.execute(delete(AiBudgetMonth))
             for model in (EmailVerificationToken, JobApplication, AuthSession, User):
                 connection.execute(delete(model))

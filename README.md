@@ -72,6 +72,8 @@ and serves React routes from the built assets.
 - [Logical container view](docs/architecture/container-view.md)
 - [Isolated Docker deployment design](docs/architecture/docker-deployment.md)
 - [CI pipeline diagram](docs/architecture/ci-pipeline.md)
+- [AI import architecture and decisions — proposed, inactive](docs/architecture/ai-import.md)
+- [AI import foundation milestone log](docs/ai-import-development-log.md)
 
 The diagrams describe source design. Consult the operator runbook and verify
 live resource identities before interpreting any deployment status.
@@ -103,7 +105,8 @@ For test boundaries and operator steps, see the
 ## Scope and next ideas
 
 The MVP is a private application tracker. **Phase 2F — Job Description Import**
-is the next MVP milestone; it is not implemented yet. Job search automation,
+has offline request/preview contracts and a default-disabled budget policy, but
+no active import flow. Job search automation,
 job-description analysis, and CV matching are later ideas, also not implemented.
 Public deployment would require separate review of HTTPS,
 credentials, email delivery, shared rate limiting, and operational safeguards.
